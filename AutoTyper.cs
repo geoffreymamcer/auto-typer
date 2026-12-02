@@ -119,6 +119,20 @@ namespace AutoTyper
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int RegisterWindowMessage(string name);
+
+        [DllImport("user32.dll")]
+        public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int processId);
+
+        public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xffff);
+        public static readonly int WM_SHOWME = SafeRegister("AutoTyper_ShowMainWindow_7f3c");
+
+        static int SafeRegister(string n) { try { return RegisterWindowMessage(n); } catch { return 0; } }
+
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
@@ -955,7 +969,7 @@ namespace AutoTyper
             mFile.DropDownItems.Add("Import Sets...", null, delegate { ImportSets(); });
             mFile.DropDownItems.Add("Export All Sets...", null, delegate { ExportSets(); });
             mFile.DropDownItems.Add(new ToolStripSeparator());
-            mFile.DropDownItems.Add("Exit", null, delegate { Close(); });
+            mFile.DropDownItems.Add("Exit (stop Auto Typer)", null, delegate { ExitApp(); });
 
             ToolStripMenuItem mSet = new ToolStripMenuItem("Set(&E)");
             ToolStripMenuItem mSpeed = new ToolStripMenuItem("Typing Speed");
@@ -1124,7 +1138,7 @@ namespace AutoTyper
             trayPause.Click += delegate { TogglePause(); };
             trayMenu.Items.Add(trayPause);
             trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add("Exit", null, delegate { Close(); });
+            trayMenu.Items.Add("Exit (stop Auto Typer)", null, delegate { ExitApp(); });
 
             tray = new NotifyIcon();
             tray.Icon = Icon ?? SystemIcons.Application;
@@ -1176,7 +1190,7 @@ namespace AutoTyper
             miStartup.Checked = IsStartup();
             miAutoUpdate.Checked = data.AutoCheckUpdates;
             TopMost = data.TopMost;
-            tray.Visible = data.MinimizeToTray;
+            tray.Visible = true;     // always shown: closing the window keeps the app running here
             UpdateStateUi();
         }
 
@@ -1565,6 +1579,11 @@ namespace AutoTyper
 
         protected override void WndProc(ref Message m)
         {
+            if (Native.WM_SHOWME != 0 && m.Msg == Native.WM_SHOWME)
+            {
+                RestoreFromTray();
+                return;
+            }
             if (m.Msg == Native.WM_HOTKEY)
             {
                 int idx = m.WParam.ToInt32() - 1;
@@ -1633,7 +1652,32 @@ namespace AutoTyper
         {
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            BringToFront();
             Activate();
+        }
+
+        void ExitApp()
+        {
+            reallyExit = true;
+            Close();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // X button: keep running in the tray (like the original app). Exit from the tray menu really quits.
+            if (!reallyExit && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                if (!shownTrayTip)
+                {
+                    shownTrayTip = true;
+                    tray.ShowBalloonTip(2500, "Auto Typer is still running",
+                        "Your hotkeys keep working. Click the tray icon to open it, or right-click > Exit to stop it.", ToolTipIcon.Info);
+                }
+                return;
+            }
+            base.OnFormClosing(e);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
@@ -1763,7 +1807,7 @@ namespace AutoTyper
                     MessageBox.Show(this, "Couldn't start the installer.\n\n" + ex.Message, "Update", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
-                Close();
+                ExitApp();
             };
             wc.DownloadFileAsync(new Uri(info.DownloadUrl), path);
         }
@@ -1776,6 +1820,8 @@ namespace AutoTyper
         // ---------------- persistence
 
         bool needsSave;
+        bool reallyExit;          // false: the X button only hides the window to the tray
+        bool shownTrayTip;
 
         void LoadData()
         {
@@ -1938,6 +1984,7 @@ namespace AutoTyper
                 "- The bottom-right shows which set is active. The status bar shows the last tab title, which helps you pick words.\n" +
                 "- Different sets can reuse the same hotkey (8 on Facebook and 8 on Instagram can type different text).\n" +
                 "- Double-click an item to copy its text. Pause (Ctrl + P) turns everything off.\n" +
+                "- The X button hides Auto Typer to the tray (near the clock); it keeps working. To stop it: right-click the tray icon > Exit.\n" +
                 "- If a site drops letters, choose Set > Typing Speed > Normal/Slow, or Set > Typing Method > Paste.\n" +
                 "- Items shown in red: another program already owns that hotkey. Pick a different one.",
                 "How To Use", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1959,8 +2006,9 @@ namespace AutoTyper
             {
                 if (!created)
                 {
-                    MessageBox.Show("Auto Typer is already running.\nLook for its icon in the system tray (near the clock).",
-                        "Auto Typer", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    // already running (maybe hidden in the tray): ask that copy to show its window
+                    try { Native.AllowSetForegroundWindow(-1); } catch { }
+                    try { Native.PostMessage(Native.HWND_BROADCAST, Native.WM_SHOWME, IntPtr.Zero, IntPtr.Zero); } catch { }
                     return;
                 }
                 Application.EnableVisualStyles();
