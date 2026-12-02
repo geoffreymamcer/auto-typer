@@ -1,0 +1,60 @@
+name: Build and Release
+
+# Publishes a new release (AutoTyper-Setup.exe + AutoTyper.exe) whenever the VERSION file changes on main.
+# The app's "Check Update" button installs the newest release.
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION must look like 1.2.3 (got '$v')" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          gh release view "v$v" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+            Write-Host "::warning::Release v$v already exists. Bump the VERSION file to publish a new one."
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Install NSIS
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          $global:LASTEXITCODE = 0
+
+      - name: Build exe and installer
+        if: steps.ver.outputs.exists == 'false'
+        shell: cmd
+        run: build.bat
+
+      - name: Publish release
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          $lines = git log -1 --format=%B | Where-Object { $_ -notmatch '^(Co-Authored-By|Claude-Session|Signed-off-by):' }
+          $msg = ($lines -join "`n").Trim()
+          $notes = "$msg`n`n---`nNew install: download **AutoTyper-Setup.exe** below and run it.`nAlready installed: open Auto Typer and click **Check Update**."
+          gh release create "v$env:VER" dist/AutoTyper-Setup.exe dist/AutoTyper.exe --target $env:GITHUB_SHA --title "Auto Typer $env:VER" --notes $notes

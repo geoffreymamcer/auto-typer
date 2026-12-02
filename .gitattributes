@@ -1,0 +1,4 @@
+*.bat text eol=crlf
+*.nsi text eol=crlf
+*.cs  text eol=crlf
+*.ico binary
