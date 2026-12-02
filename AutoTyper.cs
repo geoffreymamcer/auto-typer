@@ -87,7 +87,8 @@ namespace AutoTyper
         public List<HotkeySet> Sets = new List<HotkeySet>();
         public List<Entry> Items;        // old (v1) single list, migrated into a set on load
         public int DelayMs = 5;          // delay between characters
-        public bool UsePaste = false;    // paste via clipboard instead of typing keystrokes
+        public bool UsePaste = true;     // paste the whole text at once (instant) instead of typing letter by letter
+        public int SettingsVersion = 0;  // bumped when a default changes, so old saved settings get the new default
         public bool TopMost = false;
         public bool MinimizeToTray = true;
         public bool AutoCheckUpdates = true;
@@ -384,12 +385,11 @@ namespace AutoTyper
             ResetStats();
             text = text.Replace("\r\n", "\n").Replace('\r', '\n');
             List<Native.INPUT> buf = new List<Native.INPUT>();
-            int n = 0;
             foreach (char c in text)
             {
                 AddChar(buf, c);
                 if (delayMs > 0) { Send(buf); Thread.Sleep(delayMs); }
-                else if (++n % 50 == 0) { Send(buf); Thread.Sleep(2); }
+                // delay 0 ("Instant"): everything goes out in one batch below
             }
             Send(buf);
             return Stats();
@@ -914,6 +914,7 @@ namespace AutoTyper
         {
             this.startMinimized = startMinimized;
             LoadData();
+            if (needsSave) SaveData();
             BuildUi();
             ApplySettingsToUi();
             RefreshSets(0);
@@ -968,9 +969,9 @@ namespace AutoTyper
                 mSpeed.DropDownItems.Add(it);
             }
             ToolStripMenuItem mMethod = new ToolStripMenuItem("Typing Method");
-            miTypeKeys = new ToolStripMenuItem("Type Keystrokes (works almost everywhere)");
+            miTypeKeys = new ToolStripMenuItem("Type Letter by Letter (uses Typing Speed)");
             miTypeKeys.Click += delegate { data.UsePaste = false; SaveData(); ApplySettingsToUi(); };
-            miTypePaste = new ToolStripMenuItem("Paste via Clipboard (fastest for long text)");
+            miTypePaste = new ToolStripMenuItem("Paste Instantly (recommended)");
             miTypePaste.Click += delegate { data.UsePaste = true; SaveData(); ApplySettingsToUi(); };
             mMethod.DropDownItems.Add(miTypeKeys);
             mMethod.DropDownItems.Add(miTypePaste);
@@ -1774,6 +1775,8 @@ namespace AutoTyper
 
         // ---------------- persistence
 
+        bool needsSave;
+
         void LoadData()
         {
             try
@@ -1801,6 +1804,12 @@ namespace AutoTyper
                 data.Sets.Insert(0, old);
             }
             data.Items = null;
+            if (data.SettingsVersion < 2)
+            {
+                data.UsePaste = true;        // 1.2.2: whole text appears at once by default
+                data.SettingsVersion = 2;
+                needsSave = true;
+            }
             foreach (HotkeySet s in data.Sets)
             {
                 if (s.Items == null) s.Items = new List<Entry>();
