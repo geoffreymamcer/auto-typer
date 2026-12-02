@@ -43,10 +43,34 @@ namespace AutoTyper
             List<string> r = new List<string>();
             foreach (string p in (Match ?? "").Split(','))
             {
-                string k = p.Trim().ToLowerInvariant();
-                if (k.Length > 0) r.Add(k);
+                string k = NormalizeKeyword(p);
+                if (k.Length > 0 && !r.Contains(k)) r.Add(k);
             }
             return r;
+        }
+
+        /// "https://www.facebook.com/messages" -> "facebook", "instagram.com" -> "instagram", "Facebook" -> "facebook".
+        /// Tab titles contain the site's name, not its address, so web addresses are turned into names.
+        public static string NormalizeKeyword(string raw)
+        {
+            string k = (raw ?? "").Trim().ToLowerInvariant();
+            int scheme = k.IndexOf("://", StringComparison.Ordinal);
+            if (scheme >= 0) k = k.Substring(scheme + 3);
+            if (k.StartsWith("www.")) k = k.Substring(4);
+            if (k.IndexOf(' ') < 0 && k.IndexOf('.') > 0)
+            {
+                int slash = k.IndexOf('/');
+                if (slash >= 0) k = k.Substring(0, slash);
+                string[] parts = k.Split(new char[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2)
+                {
+                    // facebook.com -> facebook, m.facebook.com -> facebook, something.com.ph -> something
+                    int i = parts.Length - 2;
+                    if (parts.Length >= 3 && parts[i].Length <= 3 && (parts[i] == "com" || parts[i] == "co" || parts[i] == "net" || parts[i] == "org")) i--;
+                    k = parts[i];
+                }
+            }
+            return k.Trim().TrimEnd('/');
         }
 
         public bool Matches(string title)
@@ -215,6 +239,84 @@ namespace AutoTyper
         }
     }
 
+    // ------------------------------------------------------------------ activity log (Help > Activity Log)
+
+    static class Log
+    {
+        static readonly List<string> lines = new List<string>();
+        static readonly object gate = new object();
+        public static int Version;
+
+        public static void Add(string msg)
+        {
+            lock (gate)
+            {
+                lines.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + msg);
+                if (lines.Count > 400) lines.RemoveRange(0, lines.Count - 400);
+                Version++;
+            }
+        }
+
+        public static string Text()
+        {
+            lock (gate) return string.Join("\r\n", lines.ToArray());
+        }
+    }
+
+    public class LogForm : Form
+    {
+        readonly TextBox box;
+        int shown = -1;
+
+        public LogForm()
+        {
+            Text = "Auto Typer - Activity Log";
+            Font = Ui.Font;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(Ui.S(640), Ui.S(380));
+            StartPosition = FormStartPosition.CenterParent;
+            ShowInTaskbar = false;
+
+            Label top = new Label();
+            top.Dock = DockStyle.Top;
+            top.Height = Ui.S(40);
+            top.Padding = new Padding(Ui.S(6), Ui.S(4), Ui.S(6), 0);
+            top.Text = "Keep this open, click into the website and press your hotkey. Then click Copy and send the log to whoever is helping you.";
+
+            box = new TextBox();
+            box.Multiline = true; box.ReadOnly = true; box.ScrollBars = ScrollBars.Both; box.WordWrap = false;
+            box.Dock = DockStyle.Fill;
+            box.BackColor = SystemColors.Window;
+            box.Font = new Font("Consolas", 9F);
+
+            Panel bottom = new Panel();
+            bottom.Dock = DockStyle.Bottom;
+            bottom.Height = Ui.S(44);
+            Button copy = new Button();
+            copy.Text = "Copy"; copy.Size = new Size(Ui.S(90), Ui.S(30)); copy.Location = new Point(Ui.S(8), Ui.S(7));
+            copy.Click += delegate { try { Clipboard.SetText(Log.Text().Length > 0 ? Log.Text() : "(empty)"); copy.Text = "Copied!"; } catch { } };
+            Button close = new Button();
+            close.Text = "Close"; close.Size = new Size(Ui.S(90), Ui.S(30)); close.Location = new Point(Ui.S(106), Ui.S(7));
+            close.Click += delegate { Close(); };
+            bottom.Controls.Add(copy); bottom.Controls.Add(close);
+
+            Controls.Add(box); Controls.Add(bottom); Controls.Add(top);
+
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 500;
+            t.Tick += delegate
+            {
+                if (shown == Log.Version) return;
+                shown = Log.Version;
+                box.Text = Log.Text();
+                box.SelectionStart = box.TextLength;
+                box.ScrollToCaret();
+            };
+            t.Start();
+            FormClosed += delegate { t.Stop(); t.Dispose(); };
+        }
+    }
+
     // ------------------------------------------------------------------ typing engine
 
     static class Typer
@@ -229,11 +331,29 @@ namespace AutoTyper
             return i;
         }
 
+        static int sentOk, sentTotal, lastError;
+
         static void Send(List<Native.INPUT> inputs)
         {
             if (inputs.Count == 0) return;
-            Native.SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(Native.INPUT)));
+            uint n = Native.SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf(typeof(Native.INPUT)));
+            if (n != inputs.Count) lastError = Marshal.GetLastWin32Error();
+            sentOk += (int)n;
+            sentTotal += inputs.Count;
             inputs.Clear();
+        }
+
+        static void ResetStats() { sentOk = 0; sentTotal = 0; lastError = 0; }
+
+        static string Stats()
+        {
+            string r = "Windows accepted " + sentOk + " of " + sentTotal + " key events";
+            if (sentOk < sentTotal)
+            {
+                r += " (error " + lastError + ")";
+                if (lastError == 5) r += ". Access denied: the window may be running as Administrator, or another program is blocking typing";
+            }
+            return r;
         }
 
         static void AddChar(List<Native.INPUT> list, char c)
@@ -259,8 +379,9 @@ namespace AutoTyper
             Thread.Sleep(40);
         }
 
-        public static void Type(string text, int delayMs)
+        public static string Type(string text, int delayMs)
         {
+            ResetStats();
             text = text.Replace("\r\n", "\n").Replace('\r', '\n');
             List<Native.INPUT> buf = new List<Native.INPUT>();
             int n = 0;
@@ -271,10 +392,12 @@ namespace AutoTyper
                 else if (++n % 50 == 0) { Send(buf); Thread.Sleep(2); }
             }
             Send(buf);
+            return Stats();
         }
 
-        public static void Paste(string text)
+        public static string Paste(string text)
         {
+            ResetStats();
             string previous = null;
             try { if (Clipboard.ContainsText()) previous = Clipboard.GetText(); } catch { }
             SetClipboard(text);
@@ -287,6 +410,7 @@ namespace AutoTyper
             Send(l);
             Thread.Sleep(400);                            // give the target app time to read the clipboard
             if (previous != null) SetClipboard(previous);
+            return Stats();
         }
 
         public static void SetClipboard(string text)
@@ -793,6 +917,7 @@ namespace AutoTyper
             BuildUi();
             ApplySettingsToUi();
             RefreshSets(0);
+            Log.Add("Auto Typer " + Updater.Short(Updater.Current) + " started with " + data.Sets.Count + " set(s).");
 
             watchTimer = new System.Windows.Forms.Timer();
             watchTimer.Interval = 200;
@@ -870,6 +995,7 @@ namespace AutoTyper
 
             ToolStripMenuItem mHelp = new ToolStripMenuItem("Help(&H)");
             mHelp.DropDownItems.Add("How To Use", null, delegate { ShowHelp(); });
+            mHelp.DropDownItems.Add("Activity Log (troubleshooting)...", null, delegate { using (LogForm f = new LogForm()) f.ShowDialog(this); });
             mHelp.DropDownItems.Add(new ToolStripSeparator());
             mHelp.DropDownItems.Add("Check for Updates...", null, delegate { CheckForUpdates(true); });
             miAutoUpdate = new ToolStripMenuItem("Check for Updates on Startup");
@@ -1366,7 +1492,20 @@ namespace AutoTyper
             if (match != activeSet) ActivateSet(match);
 
             string now = title == null ? "" : "Tab: " + (title.Length > 32 ? title.Substring(0, 32) + "..." : title);
-            if (now != nowText) { nowText = now; lblNow.Text = now; }
+            if (now != nowText)
+            {
+                nowText = now; lblNow.Text = now;
+                if (title != null)
+                    Log.Add("Browser tab: \"" + title + "\"  ->  " + (match >= 0 ? "matches set \"" + data.Sets[match].Name + "\"" :
+                        (paused ? "paused" : "no set matches (sets look for: " + AllKeywords() + ")")));
+            }
+        }
+
+        string AllKeywords()
+        {
+            List<string> all = new List<string>();
+            foreach (HotkeySet s in data.Sets) all.AddRange(s.Keywords());
+            return all.Count == 0 ? "nothing - make a set first" : string.Join(", ", all.ToArray());
         }
 
         void ForceRecheck()
@@ -1390,8 +1529,16 @@ namespace AutoTyper
                     if (e.Key == 0) continue;
                     bool ok = false;
                     try { ok = Native.RegisterHotKey(Handle, i + 1, e.Mods | HK.NOREPEAT, (uint)e.Key); } catch { }
-                    if (ok) registered.Add(i + 1); else failed.Add(i);
+                    if (ok) registered.Add(i + 1);
+                    else
+                    {
+                        failed.Add(i);
+                        Log.Add("  Could not register " + HK.Describe(e.Key, e.Mods) + " (item " + (i + 1) + "): another program already uses it");
+                    }
                 }
+                if (!typing)
+                    Log.Add("Set \"" + set.Name + "\" ON: " + registered.Count + " hotkey(s) ready" +
+                        (set.Items.Count == 0 ? " - this set has no items yet, click Add" : ""));
                 HashSet<int> before;
                 bool changed = !failedBySet.TryGetValue(set, out before) || !before.SetEquals(failed);
                 failedBySet[set] = failed;
@@ -1420,6 +1567,7 @@ namespace AutoTyper
             if (m.Msg == Native.WM_HOTKEY)
             {
                 int idx = m.WParam.ToInt32() - 1;
+                Log.Add("Hotkey pressed (item " + (idx + 1) + ")" + (typing ? " - ignored, still typing the last one" : ""));
                 if (activeSet >= 0 && activeSet < data.Sets.Count && idx >= 0 && idx < data.Sets[activeSet].Items.Count)
                     TypeItem(data.Sets[activeSet].Items[idx]);
                 return;
@@ -1444,9 +1592,11 @@ namespace AutoTyper
                 try
                 {
                     Typer.WaitForKeysUp(key);
-                    if (paste) Typer.Paste(text); else Typer.Type(text, delay);
+                    Log.Add("  Typing " + text.Length + " character(s) by " + (paste ? "pasting" : "keystrokes") + "...");
+                    string result = paste ? Typer.Paste(text) : Typer.Type(text, delay);
+                    Log.Add("  Done. " + result);
                 }
-                catch { }
+                catch (Exception ex) { Log.Add("  Typing failed: " + ex.Message); }
                 finally
                 {
                     try
